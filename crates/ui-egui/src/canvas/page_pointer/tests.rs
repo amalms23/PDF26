@@ -53,6 +53,40 @@ fn a_touch_tap_keeps_its_position_on_the_frame_it_lifts() {
     assert_eq!(frame(&ctx, vec![], false), PagePointer::default(), "and forget it the frame after");
 }
 
+/// A stylus reports several samples a frame: the pages get every one, in order, each with the
+/// pressure its touch reported, not only where the pen is at the frame's end.
+#[test]
+fn a_pen_drag_keeps_every_sample_of_a_frame_with_its_pressure() {
+    let ctx = Context::default();
+    let pen = |phase, pos, force| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(1), phase, pos, force: Some(force) };
+    let p = pos2(50.0, 60.0);
+    frame(&ctx, vec![], false);
+    frame(&ctx, vec![pen(TouchPhase::Start, p, 0.2), Event::PointerMoved(p), button(p, PointerButton::Primary, true)], false);
+    let moves = [pos2(52.0, 60.0), pos2(55.0, 61.0), pos2(59.0, 63.0), pos2(64.0, 66.0)];
+    let events = moves.iter().enumerate().flat_map(|(i, m)| [pen(TouchPhase::Move, *m, 0.3 + 0.1 * i as f32), Event::PointerMoved(*m)]).collect();
+    let drag = frame(&ctx, events, false);
+    assert_eq!(drag.pos, Some(moves[3]));
+    assert_eq!(drag.samples.iter().map(|s| s.pos).collect::<Vec<_>>(), moves);
+    let pressures: Vec<f32> = drag.samples.iter().filter_map(|s| s.pressure).collect();
+    assert_eq!(pressures.len(), 4);
+    assert!(pressures.windows(2).all(|w| w[1] > w[0]), "{pressures:?}");
+    // A move that comes without a touch event keeps the touch's pressure (Android sends some).
+    let lone = frame(
+        &ctx,
+        vec![pen(TouchPhase::Move, pos2(66.0, 66.0), 0.8), Event::PointerMoved(pos2(66.0, 66.0)), Event::PointerMoved(pos2(68.0, 67.0))],
+        false,
+    );
+    assert_eq!(lone.samples.iter().map(|s| s.pressure).collect::<Vec<_>>(), [Some(0.8), Some(0.8)]);
+    frame(&ctx, vec![pen(TouchPhase::End, pos2(68.0, 67.0), 0.0), button(pos2(68.0, 67.0), PointerButton::Primary, false)], false);
+    frame(&ctx, vec![button(pos2(70.0, 70.0), PointerButton::Primary, true)], false);
+    // A mouse reports no pressure.
+    let mouse = frame(&ctx, vec![Event::PointerMoved(pos2(70.0, 70.0))], false);
+    assert_eq!(mouse.samples.first().and_then(|s| s.pressure), None);
+    // Nobody's press: no samples.
+    frame(&ctx, vec![button(pos2(70.0, 70.0), PointerButton::Primary, false)], false);
+    assert!(frame(&ctx, vec![Event::PointerMoved(pos2(80.0, 80.0))], false).samples.is_empty());
+}
+
 /// A click is located where it came up even after a stall's many presses and releases, past the
 /// cap on a frame's edges. Read from the edges kept, it was an earlier release's.
 #[test]

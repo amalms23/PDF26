@@ -1981,6 +1981,78 @@ fn the_eraser_cuts_strokes_and_removes_empty_drawings() {
     assert!(!list(&doc, 0).iter().any(|d| d.name(b"Subtype") == Some(b"Ink")));
 }
 
+/// A pressure stroke keeps its widths (`/PCWidths`) beside a plain `/InkList` that any reader
+/// draws, and its appearance fills an outline as wide as the pen pressed at each point.
+#[test]
+fn pressure_ink_saves_its_widths_and_fills_its_outline() {
+    let mut doc = fixture();
+    let strokes = vec![vec![[100.0, 100.0], [110.0, 100.0], [120.0, 100.0]]];
+    let widths = vec![vec![0.5, 2.0, 1.0]];
+    let shape = Shape::PressureInk { strokes: strokes.clone(), widths, highlight: false };
+    let style = Style { width: 4.0, ..Style::default_for(&shape) };
+    let i = add_annotation(&mut doc, &NewAnnotation { page: 0, shape, style, contents: String::new(), author: String::new() }, &meta("p")).unwrap();
+    let d = &list(&doc, 0)[i];
+    assert_eq!(d.name(b"Subtype"), Some(&b"Ink"[..]));
+    assert_eq!(d.get(b"InkList").unwrap().as_array().unwrap().len(), 1);
+    let w: Vec<f64> = d.get(b"PCWidths").unwrap().as_array().unwrap()[0].as_array().unwrap().iter().map(|o| o.as_f64().unwrap()).collect();
+    assert_eq!(w, vec![0.5, 2.0, 1.0]);
+    let ap = ap_content(&doc, d);
+    // Filled (`f`), in the stroke colour as a fill (`rg`), with no stroked path.
+    assert!(ap.contains(" rg\n") && ap.contains("f\n") && !ap.contains("\nS\n"), "{ap}");
+    // The widest point (2 × 4 pt) reaches 4 pt from the line, and /Rect holds it.
+    let r = rect(d);
+    assert!(r[3] >= 104.0 && r[1] <= 96.0, "/Rect {r:?}");
+    // The plain stroke stays a stroke.
+    let j = add_annotation(&mut doc, &new(0, Shape::Ink { strokes }), &meta("plain")).unwrap();
+    assert!(ap_content(&doc, &list(&doc, 0)[j]).contains("S\n"));
+}
+
+#[test]
+fn pressure_ink_needs_one_width_per_point() {
+    let mut doc = fixture();
+    let strokes = vec![vec![[0.0, 0.0], [10.0, 10.0]]];
+    for widths in [vec![vec![1.0]], vec![vec![1.0, f64::NAN]], vec![vec![1.0, 0.0]], vec![]] {
+        let shape = Shape::PressureInk { strokes: strokes.clone(), widths, highlight: false };
+        assert!(add_annotation(&mut doc, &new(0, shape), &meta("x")).is_err());
+    }
+}
+
+/// The curve a stroke is drawn along goes through every one of its points, and its widths ease
+/// between theirs.
+#[test]
+fn ink_curve_passes_through_the_points_with_their_widths() {
+    let pts = [(0.0, 0.0), (10.0, 5.0), (20.0, 0.0), (21.0, 0.5)];
+    let curve = crate::appearance::ink_curve(&pts, &[1.0, 2.0, 1.0, 1.0], 1.0);
+    for p in pts {
+        assert!(curve.iter().any(|c| (c.0 - p.0).abs() < 1e-9 && (c.1 - p.1).abs() < 1e-9), "{p:?} on the curve");
+    }
+    let at_peak = curve.iter().find(|c| (c.0 - 10.0).abs() < 1e-9).map(|c| c.2);
+    assert_eq!(at_peak, Some(2.0));
+    assert!(curve.windows(2).all(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1) <= 1.5), "pieces about a point long");
+    assert_eq!(crate::appearance::ink_curve(&[], &[], 1.0), vec![]);
+}
+
+#[test]
+fn the_eraser_cuts_a_pressure_stroke_with_its_widths() {
+    let mut doc = fixture();
+    let line: Vec<[f64; 2]> = (0..=10).map(|k| [100.0 + k as f64 * 20.0, 500.0]).collect();
+    let widths: Vec<f64> = (0..=10).map(|k| 0.5 + k as f64 * 0.1).collect();
+    let shape = Shape::PressureInk { strokes: vec![line], widths: vec![widths], highlight: false };
+    let i = add_annotation(&mut doc, &new(0, shape), &meta("i")).unwrap();
+    assert!(erase_ink(&mut doc, 0, i, &[[200.0, 550.0], [200.0, 450.0]], 5.0, &meta("e")).unwrap());
+    let d = &list(&doc, 0)[i];
+    let ink = d.get(b"InkList").unwrap().as_array().unwrap();
+    let w = d.get(b"PCWidths").unwrap().as_array().unwrap();
+    assert_eq!(ink.len(), 2, "cut in two");
+    assert_eq!(w.len(), 2, "and so are its widths");
+    for (s, ws) in ink.iter().zip(w) {
+        assert_eq!(s.as_array().unwrap().len() / 2, ws.as_array().unwrap().len(), "one width per point");
+    }
+    // The left piece is thinner than the right, as drawn.
+    let first = |o: &Object| o.as_array().unwrap()[0].as_f64().unwrap();
+    assert!(first(&w[0]) < first(&w[1]));
+}
+
 /// A document holding only a catalog, for appearance builds from a bare dictionary whose
 /// values are all direct.
 fn bare_doc() -> Document {

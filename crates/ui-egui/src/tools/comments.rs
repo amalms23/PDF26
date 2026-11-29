@@ -28,6 +28,10 @@ pub(crate) use input::delete_selected;
 mod lasso;
 mod menu;
 mod paint;
+mod pen;
+pub(crate) use paint::paint_stroke;
+pub use pen::{Fidelity, PenSettings, Prediction, PressureCurve, SNAP_HOLD_RANGE, Smoothing};
+pub(crate) use pen::{MIN_STEP as MIN_PEN_STEP, PenSample, PenTrack, finish as finish_stroke};
 mod popups;
 mod snap;
 mod state;
@@ -342,6 +346,8 @@ pub struct CommentPrefs {
     pub hide_empty_highlight_hover: bool,
     /// The freehand highlighter draws straight lines, from where it is pressed to where it is let go.
     pub straight_marker: bool,
+    /// How freehand strokes are taken from the pen (Preferences ▸ Stylus).
+    pub pen: PenSettings,
 }
 
 impl Default for CommentPrefs {
@@ -354,6 +360,7 @@ impl Default for CommentPrefs {
             group_tool: [CommentTool::Note, CommentTool::Highlight, CommentTool::Ink],
             hide_empty_highlight_hover: false,
             straight_marker: false,
+            pen: PenSettings::default(),
         }
     }
 }

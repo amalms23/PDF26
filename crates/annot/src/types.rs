@@ -385,6 +385,15 @@ pub enum Shape {
     Ink {
         strokes: Vec<Vec<[f64; 2]>>,
     },
+    /// Freehand strokes whose width follows the pen's pressure: `widths` holds, for every point
+    /// of every stroke, its width as a multiple of the style's (`/PCWidths`, read by the
+    /// appearance; other readers draw the plain `/InkList`). `highlight`: the freehand
+    /// highlighter's look and intent.
+    PressureInk {
+        strokes: Vec<Vec<[f64; 2]>>,
+        widths: Vec<Vec<f64>>,
+        highlight: bool,
+    },
     /// A text box (FreeText) showing the comment's contents.
     TextBox {
         rect: [f64; 4],
@@ -512,7 +521,7 @@ impl Shape {
             Shape::Rectangle { .. } => "Square",
             Shape::Oval { .. } => "Circle",
             Shape::Line { .. } => "Line",
-            Shape::Ink { .. } | Shape::FreehandHighlight { .. } | Shape::Signature { .. } => "Ink",
+            Shape::Ink { .. } | Shape::PressureInk { .. } | Shape::FreehandHighlight { .. } | Shape::Signature { .. } => "Ink",
             Shape::TextBox { .. } | Shape::Typewriter { .. } | Shape::Callout { .. } => "FreeText",
             Shape::Mark { .. } | Shape::Stamp { .. } | Shape::CustomStamp { .. } | Shape::TypedSignature { .. } => "Stamp",
             Shape::Redact { .. } => "Redact",
@@ -746,8 +755,10 @@ impl Style {
             }
             Shape::Callout { .. } => ([0.0, 0.0, 0.0], 1.0),
             Shape::Caret { .. } | Shape::Attachment { .. } => ([0.0, 0.47, 0.84], 1.0),
-            Shape::FreehandHighlight { .. } => return Self { color: [1.0, 0.94, 0.0], opacity: 0.35, width: 14.0, ..Self::default() },
-            Shape::Ink { .. } => ([0.0, 0.4, 0.87], 2.0),
+            Shape::FreehandHighlight { .. } | Shape::PressureInk { highlight: true, .. } => {
+                return Self { color: [1.0, 0.94, 0.0], opacity: 0.35, width: 14.0, ..Self::default() };
+            }
+            Shape::Ink { .. } | Shape::PressureInk { highlight: false, .. } => ([0.0, 0.4, 0.87], 2.0),
             Shape::TextBox { .. } | Shape::Typewriter { .. } => ([0.0, 0.0, 0.0], 0.0),
             Shape::Mark { .. } => ([0.0, 0.0, 0.0], 1.5),
             Shape::Signature { .. } => ([0.0, 0.0, 0.0], 1.5),

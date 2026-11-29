@@ -52,13 +52,21 @@ pub(crate) struct PagePointer {
     /// A primary press the pages hold turned into a drag this frame. egui's own `drag_started()`
     /// counts every button, so a right-button drag would start what a left-button drag does.
     pub drag_started: bool,
+    /// Every place the pointer moved to this frame, in order, with the pressure a pen or touch
+    /// reported there, while the pages hold a press: a stylus reports several a frame, which
+    /// `pos` (the last) alone would lose. At most [`MAX_SAMPLES`].
+    pub samples: Vec<crate::comments::PenSample>,
 }
+
+/// How many of a frame's pointer samples are kept: a stylus at 500 Hz gives eight a frame, one
+/// after a long stall any number.
+pub(crate) const MAX_SAMPLES: usize = 512;
 
 impl PagePointer {
     /// The pointer for `resp`, the content widget that holds every page, allocated in `ui`, while
     /// a dialog is open over the window or not (`modal`).
     pub(crate) fn read(ui: &egui::Ui, resp: &egui::Response, modal: bool) -> Self {
-        let (at, origin, edges, released, primary_down, any_down, modifiers) = ui.input(|i| {
+        let (at, origin, edges, released, primary_down, any_down, modifiers, samples) = ui.input(|i| {
             (
                 i.pointer.interact_pos(),
                 i.pointer.press_origin(),
@@ -67,6 +75,7 @@ impl PagePointer {
                 i.pointer.primary_down(),
                 i.pointer.any_down(),
                 press_modifiers(&i.events).unwrap_or(i.modifiers),
+                samples(&i.events),
             )
         });
         // egui's own answer to "do the pages hold a press?": from the press on until the frame
@@ -82,10 +91,20 @@ impl PagePointer {
             resp.dragged() || resp.drag_stopped() || (!modal && (resp.interact_pointer_pos().is_some() || press_origin.is_some_and(|p| on_top(&p))));
         let pos = at.filter(|p| held || on_top(p));
         if !held {
-            return Self { pos, origin: None, edges: Vec::new(), released: None, primary_down, any_down, modifiers, drag_started: false };
+            return Self {
+                pos,
+                origin: None,
+                edges: Vec::new(),
+                released: None,
+                primary_down,
+                any_down,
+                modifiers,
+                drag_started: false,
+                samples: Vec::new(),
+            };
         }
         let drag_started = resp.drag_started_by(PointerButton::Primary);
-        Self { pos, origin: press_origin, edges, released, primary_down, any_down, modifiers, drag_started }
+        Self { pos, origin: press_origin, edges, released, primary_down, any_down, modifiers, drag_started, samples }
     }
 
     /// Where the pointer is, when it is inside `r`.
@@ -130,6 +149,29 @@ fn last_release(events: &[Event]) -> Option<Pos2> {
         Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } if pos.is_finite() => Some(*pos),
         _ => None,
     })
+}
+
+/// Every place the pointer moved to among `events`, in order (the first [`MAX_SAMPLES`]), each
+/// with the pressure of the touch in progress: egui-winit reports a touch as its `Touch` event
+/// (which has the pressure) and then the pointer's move to it, but a move can also come on its
+/// own (Android sends some without a touch event before them), and keeps the touch's latest
+/// pressure until the touch ends. A mouse has none.
+pub(crate) fn samples(events: &[Event]) -> Vec<crate::comments::PenSample> {
+    let mut pressure = None;
+    let mut out = Vec::new();
+    for e in events {
+        match e {
+            Event::Touch { force, phase, .. } => {
+                let lifted = matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel);
+                pressure = force.filter(|f| f.is_finite() && !lifted).or(if lifted { None } else { pressure });
+            }
+            Event::PointerMoved(pos) if pos.is_finite() && out.len() < MAX_SAMPLES => {
+                out.push(crate::comments::PenSample { pos: *pos, pressure });
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The first [`MAX_EDGES`] primary presses and releases among `events`, in order.

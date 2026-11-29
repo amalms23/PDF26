@@ -3822,6 +3822,18 @@ evidence = ["crates/ui-egui/tests/it/comments.rs::shapes_and_ink_are_drawn_by_dr
 notes = "one ink annotation per stroke; strokes are drawn as smooth curves through their points, as in Acrobat; resize with the 8 handles (the strokes scale into the new box)"
 
 [[feature]]
+id = "comment.stylus"
+title = "Stylus settings: precise capture, smoothing, pressure, prediction"
+area = "E"
+tier = "P1"
+milestone = "M5"
+status = "shipped"
+commands = ["app.stylus_settings", "comment.ink"]
+tools = ["comment_add"]
+evidence = ["crates/ui-egui/src/tools/comments/pen/tests.rs::with_smoothing_off_every_sample_is_the_stroke", "crates/ui-egui/src/tools/comments/pen/tests.rs::smoothing_never_moves_a_point_already_drawn", "crates/ui-egui/src/tools/comments/pen/tests.rs::pressure_sets_the_width", "crates/ui-egui/src/tools/comments/pen/tests.rs::prediction_reaches_ahead_of_a_moving_pen_only", "crates/ui-egui/src/canvas/page_pointer/tests.rs::a_pen_drag_keeps_every_sample_of_a_frame_with_its_pressure", "crates/annot/src/tests.rs::pressure_ink_saves_its_widths_and_fills_its_outline", "crates/annot/src/tests.rs::the_eraser_cuts_a_pressure_stroke_with_its_widths", "crates/automation/tests/it/automation.rs::pressure_ink_through_tools"]
+notes = "Preferences ▸ Stylus (also Stylus settings… on the tablet bar). Every pointer sample of a frame is kept and the stroke goes through them exactly; the live stroke is drawn along the same curve as the saved appearance, so nothing moves when the pen lifts. Choices: smoothing Off (default) / Light / Medium / Strong (a causal 1€ filter: a drawn point never moves); width follows pressure (default on for the pen, off for the highlighter) with a Soft / Linear / Firm response and a width range; width from speed for pens without pressure; tapered ends; prediction Off / Short (default) / Long, drawn ahead of the pen and never saved; saved detail Exact / Fine (default) / Compact; hold-to-shape on/off and its hold time; low-latency (unbuffered) stylus input on Android; Stylus only; a pad to try them on. A pressure stroke is an Ink annotation with a plain /InkList for other readers and per-point widths in /PCWidths, drawn as a filled outline; the eraser cuts the widths with the strokes. Missing: front-buffered rendering (ink drawn straight to the display ahead of the app frame), tilt, and pressure on Windows/macOS pens that winit reports without force."
+
+[[feature]]
 id = "comment.eraser"
 title = "Eraser for ink strokes"
 area = "E"

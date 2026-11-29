@@ -200,15 +200,20 @@ fn paint_points(painter: &egui::Painter, cx: &PageCx<'_>, view: &DocView, a: &An
 fn paint_gesture(painter: &egui::Painter, cx: &PageCx<'_>, view: &DocView) {
     let now = painter.ctx().input(|i| i.time);
     for s in view.comments.settling.iter().filter(|s| s.page == cx.page && now - s.since < SETTLE_SECS) {
-        paint_draw(painter, cx, &s.tool, &s.points);
+        paint_draw(painter, cx, &s.tool, &s.points, &s.widths, &[]);
     }
     if let Some(Gesture::Draw { page, tool, points }) = &view.comments.gesture
         && *page == cx.page
     {
         // A stroke held still shows the shape it snapped to.
         match view.comments.hold.as_ref().and_then(|h| h.snap.as_ref()) {
-            Some(snap) => paint_draw(painter, cx, tool, &snap.outline()),
-            None => paint_draw(painter, cx, tool, points),
+            Some(snap) => paint_draw(painter, cx, tool, &snap.outline(), &[], &[]),
+            None => {
+                // The pen's widths and the points predicted ahead of it.
+                let pen = view.comments.pen.as_ref();
+                let widths = pen.filter(|_| cx.prefs.pen.varies(*tool == CommentTool::FreehandHighlight)).map_or(&[][..], |p| &p.widths[..]);
+                paint_draw(painter, cx, tool, points, widths, pen.map_or(&[][..], |p| &p.predicted[..]))
+            }
         }
     }
     // The Lasso's selection: one dashed box around all of it, which a drag moves.
@@ -299,7 +304,7 @@ fn paint_outline(painter: &egui::Painter, outline: &pdfcraft_engine::CommentOutl
 }
 
 /// A drawing tool's shape from its points (a live drag, or a released one still settling).
-fn paint_draw(painter: &egui::Painter, cx: &PageCx<'_>, tool: &CommentTool, points: &[[f64; 2]]) {
+fn paint_draw(painter: &egui::Painter, cx: &PageCx<'_>, tool: &CommentTool, points: &[[f64; 2]], widths: &[f64], ahead: &[[f64; 2]]) {
     {
         let style = cx.prefs.style(*tool);
         let zoom = cx.xf.zoom();
@@ -307,9 +312,8 @@ fn paint_draw(painter: &egui::Painter, cx: &PageCx<'_>, tool: &CommentTool, poin
         let pts: Vec<Pos2> = points.iter().map(|p| cx.to_screen(*p)).collect();
         match tool {
             CommentTool::Ink | CommentTool::FreehandHighlight => {
-                // Steadied as it will be saved, so nothing moves when the pen lifts.
-                let steady = steady_stroke(points).into_iter().map(|p| cx.to_screen(p)).collect();
-                painter.add(egui::Shape::line(steady, stroke));
+                // Drawn as it will be saved, so nothing moves when the pen lifts.
+                paint_stroke(painter, &|p| cx.to_screen(p), points, widths, ahead, stroke);
             }
             CommentTool::Lasso => {
                 // The loop so far, closed back to where it began.
@@ -380,8 +384,8 @@ pub(super) fn drawn_shape(tool: CommentTool, points: &[[f64; 2]]) -> Option<Shap
     let rect = [first[0].min(last[0]), first[1].min(last[1]), first[0].max(last[0]), first[1].max(last[1])];
     let big = rect[2] - rect[0] >= 2.0 && rect[3] - rect[1] >= 2.0;
     match tool {
-        CommentTool::FreehandHighlight if !points.is_empty() => Some(Shape::FreehandHighlight { strokes: vec![smooth_stroke(points)] }),
-        CommentTool::Ink if !points.is_empty() => Some(Shape::Ink { strokes: vec![smooth_stroke(points)] }),
+        CommentTool::FreehandHighlight if !points.is_empty() => Some(Shape::FreehandHighlight { strokes: vec![points.to_vec()] }),
+        CommentTool::Ink if !points.is_empty() => Some(Shape::Ink { strokes: vec![points.to_vec()] }),
         CommentTool::Line | CommentTool::Arrow if far => Some(Shape::Line {
             from: first,
             to: last,
@@ -454,59 +458,112 @@ pub(super) fn new_comment(cx: &PageCx<'_>, tool: CommentTool, shape: Shape, cont
     Edit::AddAnnotation(NewAnnotation { page: cx.page, shape, style: cx.prefs.style(tool), contents, author: cx.prefs.author.clone() })
 }
 
-/// The most points a smoothed stroke keeps: one drawn for minutes stays a reasonable size.
+/// The most points a saved stroke keeps: one drawn for minutes stays a reasonable size.
 pub(super) const MAX_STROKE_POINTS: usize = 8000;
 
-/// The sharpest turn (degrees) still eased as jitter; sharper is a corner the hand meant (the
-/// point of a "v", the top of a "k") and stays sharp.
-const CORNER_DEG: f64 = 55.0;
+/// A finished freehand stroke (`points` with their `widths`) as it is saved, with the points
+/// and widths it keeps ([`super::pen::finish`]): the stroke as drawn, nothing eased after the
+/// pen lifts, so what was on screen is what is saved. A stroke whose width follows the pen is
+/// a pressure drawing. `None` for no points.
+pub(super) fn drawn_stroke(cx: &PageCx<'_>, tool: CommentTool, points: &[[f64; 2]], widths: &[f64]) -> Option<(Shape, Vec<[f64; 2]>, Vec<f64>)> {
+    let highlight = tool == CommentTool::FreehandHighlight;
+    let pen = &cx.prefs.pen;
+    let half = cx.prefs.style(tool).width / 2.0;
+    let (points, widths) = super::pen::finish(points, widths, pen, pen.varies(highlight), half, MAX_STROKE_POINTS);
+    if points.is_empty() {
+        return None;
+    }
+    let shape = match &widths {
+        Some(w) => Shape::PressureInk { strokes: vec![points.clone()], widths: vec![w.clone()], highlight },
+        None if highlight => Shape::FreehandHighlight { strokes: vec![points.clone()] },
+        None => Shape::Ink { strokes: vec![points.clone()] },
+    };
+    Some((shape, points, widths.unwrap_or_default()))
+}
 
-/// How far (points) a dropped point may lie from the line that replaces it: a twentieth of a
-/// millimetre, finer than any pen draws.
-const SIMPLIFY_PT: f64 = 0.15;
-
-/// A freehand stroke eased as a pen on paper looks: the hand's jitter taken out, its corners
-/// kept. Each point that turns gently is eased toward its neighbours (twice); a point where the
-/// stroke turns sharply is left where it is. Used for the live stroke too, so nothing moves when
-/// the pen lifts. Points that aren't numbers are dropped.
-pub(super) fn steady_stroke(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
-    let mut out: Vec<[f64; 2]> = points.iter().copied().filter(|p| p[0].is_finite() && p[1].is_finite()).collect();
-    for _ in 0..2 {
-        let prev = out.clone();
-        for (i, w) in prev.windows(3).enumerate() {
-            let (a, b, c) = (w[0], w[1], w[2]);
-            let (u, v) = ([b[0] - a[0], b[1] - a[1]], [c[0] - b[0], c[1] - b[1]]);
-            let turn = (u[0] * v[1] - u[1] * v[0]).atan2(u[0] * v[0] + u[1] * v[1]).abs().to_degrees();
-            if turn < CORNER_DEG
-                && let Some(p) = out.get_mut(i + 1)
+/// A freehand stroke on screen: through `points` (user space, mapped by `to_screen`; `widths` one each, empty for one
+/// width) and on through `ahead`, the points predicted past the pen. It is drawn along the
+/// same curve as its saved appearance ([`pdfcraft_engine::annot_text::ink_curve`]), so nothing
+/// moves when the pen lifts. A stroke of one width is a line; one whose width follows the pen
+/// is a band as wide as it is at each point, with round ends.
+pub(crate) fn paint_stroke(
+    painter: &egui::Painter,
+    to_screen: &dyn Fn([f64; 2]) -> Pos2,
+    points: &[[f64; 2]],
+    widths: &[f64],
+    ahead: &[[f64; 2]],
+    stroke: Stroke,
+) {
+    use pdfcraft_engine::annot_text::{INK_CURVE_STEP, ink_curve};
+    let pts: Vec<(f64, f64)> = points.iter().chain(ahead).filter(|p| p[0].is_finite() && p[1].is_finite()).map(|p| (p[0], p[1])).collect();
+    let varies = !widths.is_empty();
+    let mut ws = widths.to_vec();
+    ws.resize(pts.len(), widths.last().copied().unwrap_or(1.0));
+    let curve: Vec<(Pos2, f32)> =
+        ink_curve(&pts, &ws, INK_CURVE_STEP).into_iter().map(|(x, y, w)| (to_screen([x, y]), w as f32 * stroke.width)).collect();
+    let color = stroke.color;
+    match curve.as_slice() {
+        [] => {}
+        [(p, w)] => {
+            painter.circle_filled(*p, w / 2.0, color);
+        }
+        _ if !varies => {
+            painter.add(egui::Shape::line(curve.iter().map(|(p, _)| *p).collect(), stroke));
+            // The saved stroke's round ends (a translucent end would darken where it overlaps).
+            if color.a() == 255
+                && let (Some((a, _)), Some((b, _))) = (curve.first(), curve.last())
             {
-                *p = [(a[0] + 2.0 * b[0] + c[0]) / 4.0, (a[1] + 2.0 * b[1] + c[1]) / 4.0];
+                painter.circle_filled(*a, stroke.width / 2.0, color);
+                painter.circle_filled(*b, stroke.width / 2.0, color);
+            }
+        }
+        _ => {
+            painter.add(egui::Shape::mesh(band(&curve, color)));
+        }
+    }
+}
+
+/// The band of a stroke whose width changes along it (screen points with their widths), as one
+/// mesh: each point offset to either side along the stroke's normal there, joined into
+/// triangles, and a half-disc at each end.
+fn band(curve: &[(Pos2, f32)], color: Color32) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    let n = curve.len();
+    let normal = |i: usize| {
+        let a = curve.get(i.saturating_sub(1)).map_or(Pos2::ZERO, |c| c.0);
+        let b = curve.get((i + 1).min(n.saturating_sub(1))).map_or(Pos2::ZERO, |c| c.0);
+        let d = b - a;
+        if d.length() > 1e-6 { egui::vec2(-d.y, d.x).normalized() } else { egui::Vec2::ZERO }
+    };
+    for (i, (p, w)) in curve.iter().enumerate() {
+        let off = normal(i) * (w / 2.0);
+        mesh.colored_vertex(*p + off, color);
+        mesh.colored_vertex(*p - off, color);
+        if i > 0 {
+            let k = (2 * i) as u32;
+            mesh.add_triangle(k - 2, k - 1, k);
+            mesh.add_triangle(k - 1, k + 1, k);
+        }
+    }
+    // Round ends: a fan of a half-disc from each end's centre, on the side away from the stroke.
+    for (i, sign) in [(0usize, -1.0f32), (n.saturating_sub(1), 1.0)] {
+        let Some(&(c, w)) = curve.get(i) else { continue };
+        let nrm = normal(i);
+        if nrm == egui::Vec2::ZERO {
+            continue;
+        }
+        let along = egui::vec2(nrm.y, -nrm.x) * sign;
+        let centre = mesh.vertices.len() as u32;
+        mesh.colored_vertex(c, color);
+        const STEPS: u32 = 8;
+        for s in 0..=STEPS {
+            let a = std::f32::consts::PI * s as f32 / STEPS as f32;
+            let dir = nrm * a.cos() + along * a.sin();
+            mesh.colored_vertex(c + dir * (w / 2.0), color);
+            if s > 0 {
+                mesh.add_triangle(centre, centre + s, centre + s + 1);
             }
         }
     }
-    out
-}
-
-/// A finished freehand stroke as it is saved: steadied ([`steady_stroke`]), then without the
-/// points that lie on the line through their neighbours anyway, so a page of handwriting stays
-/// small (its appearance draws smooth curves through what is left). It still starts and ends
-/// exactly where the pen touched and lifted. Strokes of one or two points (a dot, a dash) are
-/// kept as they are, and the result is capped at [`MAX_STROKE_POINTS`].
-pub(super) fn smooth_stroke(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
-    let mut out = steady_stroke(points);
-    if out.len() < 3 {
-        return out;
-    }
-    out = super::snap::simplify(&out, SIMPLIFY_PT);
-    if out.len() > MAX_STROKE_POINTS {
-        let step = out.len().div_ceil(MAX_STROKE_POINTS);
-        let last = out.last().copied();
-        out = out.into_iter().step_by(step).collect();
-        if let Some(last) = last
-            && out.last() != Some(&last)
-        {
-            out.push(last);
-        }
-    }
-    out
+    mesh
 }

@@ -180,6 +180,128 @@ fn cubic_extremes(p0: (f64, f64), c1: (f64, f64), c2: (f64, f64), p3: (f64, f64)
     out
 }
 
+/// The widest a point of a pressure stroke draws, as a multiple of the style's width
+/// (`/PCWidths`); wider stored values are taken as this.
+pub const MAX_INK_WIDTH_FACTOR: f64 = 4.0;
+/// The thinnest, likewise: a stroke never vanishes where the pen was pressed lightly.
+pub const MIN_INK_WIDTH_FACTOR: f64 = 0.05;
+/// How long (points) the straight pieces are that draw an ink stroke's curve ([`ink_curve`]).
+pub const INK_CURVE_STEP: f64 = 1.0;
+
+/// The points of a stroke's smooth curve ([`smooth_segments`]) close enough together that
+/// straight lines between them draw it: each segment is cut into pieces about `step` long (at
+/// most 16), and each point carries its width, eased linearly between the stroke's points.
+/// `widths` is one per point of `pts`; a missing one is 1. The live stroke on screen and the
+/// saved appearance both draw these, so a stroke looks the same while drawn and once saved.
+pub fn ink_curve(pts: &[(f64, f64)], widths: &[f64], step: f64) -> Vec<(f64, f64, f64)> {
+    let w = |i: usize| widths.get(i).copied().filter(|w| w.is_finite()).unwrap_or(1.0).clamp(MIN_INK_WIDTH_FACTOR, MAX_INK_WIDTH_FACTOR);
+    let Some(&first) = pts.first() else { return Vec::new() };
+    let step = if step.is_finite() && step > 0.0 { step } else { 1.0 };
+    let mut out = vec![(first.0, first.1, w(0))];
+    for (i, [c1, c2, end]) in smooth_segments(pts).into_iter().enumerate() {
+        let start = pts.get(i).copied().unwrap_or(end);
+        let len = (end.0 - start.0).hypot(end.1 - start.1);
+        let pieces = (len / step).ceil().clamp(1.0, 16.0) as usize;
+        let (w0, w1) = (w(i), w(i + 1));
+        for k in 1..=pieces {
+            let t = k as f64 / pieces as f64;
+            let u = 1.0 - t;
+            let b = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+            let x = b[0] * start.0 + b[1] * c1.0 + b[2] * c2.0 + b[3] * end.0;
+            let y = b[0] * start.1 + b[1] * c1.1 + b[2] * c2.1 + b[3] * end.1;
+            out.push((x, y, w0 + (w1 - w0) * t));
+        }
+    }
+    out
+}
+
+/// A stroke's widths as `/PCWidths` keeps them: three decimals, within
+/// [`MIN_INK_WIDTH_FACTOR`]..=[`MAX_INK_WIDTH_FACTOR`]; a width that isn't a number is 1.
+pub fn stored_widths(widths: &[f64]) -> Vec<f64> {
+    widths.iter().map(|w| if w.is_finite() { (w.clamp(MIN_INK_WIDTH_FACTOR, MAX_INK_WIDTH_FACTOR) * 1000.0).round() / 1000.0 } else { 1.0 }).collect()
+}
+
+/// The filled outline of a stroke whose width changes along it, as path operators: a round
+/// dot at every point of `curve` (x, y, width) and the band joining each to the next, all wound
+/// the same way, so one nonzero fill paints their union once, overlaps and all (a translucent
+/// stroke stays even where it crosses itself or turns sharply).
+fn variable_outline(curve: &[(f64, f64, f64)], width: f64) -> String {
+    let mut c = String::new();
+    // A circle of radius r around (x, y), counter-clockwise, in four Bézier quarters.
+    let dot = |c: &mut String, x: f64, y: f64, r: f64| {
+        let k = 0.552_284_75 * r;
+        c.push_str(&format!(
+            "{} {} m {} {} {} {} {} {} c {} {} {} {} {} {} c {} {} {} {} {} {} c {} {} {} {} {} {} c h\n",
+            n(x + r),
+            n(y),
+            n(x + r),
+            n(y + k),
+            n(x + k),
+            n(y + r),
+            n(x),
+            n(y + r),
+            n(x - k),
+            n(y + r),
+            n(x - r),
+            n(y + k),
+            n(x - r),
+            n(y),
+            n(x - r),
+            n(y - k),
+            n(x - k),
+            n(y - r),
+            n(x),
+            n(y - r),
+            n(x + k),
+            n(y - r),
+            n(x + r),
+            n(y - k),
+            n(x + r),
+            n(y)
+        ));
+    };
+    for (i, &(x, y, w)) in curve.iter().enumerate() {
+        let r = (w * width / 2.0).max(0.01);
+        dot(&mut c, x, y, r);
+        let Some(&(x1, y1, w1)) = curve.get(i + 1) else { continue };
+        let (dx, dy) = (x1 - x, y1 - y);
+        let len = dx.hypot(dy);
+        if len <= 1e-9 {
+            continue;
+        }
+        let r1 = (w1 * width / 2.0).max(0.01);
+        // The left-hand normal; the band goes right side forward, left side back, which is
+        // counter-clockwise like the dots.
+        let (nx, ny) = (-dy / len, dx / len);
+        c.push_str(&format!(
+            "{} {} m {} {} l {} {} l {} {} l h\n",
+            n(x - nx * r),
+            n(y - ny * r),
+            n(x1 - nx * r1),
+            n(y1 - ny * r1),
+            n(x1 + nx * r1),
+            n(y1 + ny * r1),
+            n(x + nx * r),
+            n(y + ny * r)
+        ));
+    }
+    c
+}
+
+/// The widths `/PCWidths` gives each stroke of `/InkList` (`list`), as multiples of the style's
+/// width: `None` for a stroke that has none, or not one per point, which draws at one width.
+pub fn ink_widths(d: &Dict, list: &[Object]) -> Vec<Option<Vec<f64>>> {
+    let widths = d.get(b"PCWidths").and_then(|w| w.as_array());
+    list.iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let points = s.as_array().map_or(0, |a| a.len() / 2);
+            let w: Vec<f64> = widths?.get(i)?.as_array()?.iter().map(Object::as_f64).collect::<Option<_>>()?;
+            (w.len() == points && w.iter().all(|x| x.is_finite())).then_some(w)
+        })
+        .collect()
+}
+
 /// `c` operators for [`smooth_segments`] (the path already starts at the first point).
 fn smooth_curve(pts: &[(f64, f64)]) -> String {
     smooth_segments(pts).iter().map(|[a, b, e]| format!("{} {} {} {} {} {} c\n", n(a.0), n(a.1), n(b.0), n(b.1), n(e.0), n(e.1))).collect()
@@ -1224,9 +1346,18 @@ fn draw_ink(context: &AppearanceContext<'_>, drawing: &mut AppearanceDrawing) ->
     let list = d.get(b"InkList")?.as_array()?;
     // `/BS` gives an ink stroke its width and dash pattern (Table 182).
     c.push_str(&format!("{}{} w 1 J 1 j\n{}", rg_stroke(col), n(w), dash(d)));
-    for s in list {
+    let widths = ink_widths(d, list);
+    for (s, widths) in list.iter().zip(widths) {
         let pts: Vec<f64> = s.as_array()?.iter().map(|o| o.as_f64()).collect::<Option<_>>()?;
         let pts: Vec<(f64, f64)> = pts.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect();
+        // A pressure stroke (`/PCWidths`): its outline filled, as wide at each point as the pen
+        // pressed there. A dashed one keeps its dashes at one width.
+        if let Some(widths) = widths.filter(|_| !pts.is_empty() && d.get(b"BS").and_then(|b| b.as_dict()).and_then(|b| b.get(b"D")).is_none()) {
+            c.push_str(&rg(col));
+            c.push_str(&variable_outline(&ink_curve(&pts, &widths, INK_CURVE_STEP), w));
+            c.push_str("f\n");
+            continue;
+        }
         let Some(first) = pts.first() else { continue };
         c.push_str(&format!("{} {} m\n", n(first.0), n(first.1)));
         match pts.as_slice() {

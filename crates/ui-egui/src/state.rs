@@ -102,6 +102,8 @@ pub(crate) type GridFile = (String, Result<Vec<u8>, std::path::PathBuf>);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dialog {
     WordCount,
+    /// The stylus settings on their own (Preferences ▸ Stylus, from the tablet bar).
+    Stylus,
     CreateImages,
     Properties(PropsTab),
     About,

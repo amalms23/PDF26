@@ -103,6 +103,20 @@ pub(crate) fn rect_for(shape: &Shape, style: &Style) -> Result<[f64; 4], AnnotEr
             }
             grow(ink_bounds(strokes).unwrap_or_default(), half + 1.0)
         }
+        Shape::PressureInk { strokes, widths, .. } => {
+            if strokes.iter().all(Vec::is_empty) || !strokes.iter().flatten().all(|p| finite(p)) {
+                return Err(bad("drawing (no points)"));
+            }
+            if widths.len() != strokes.len()
+                || strokes.iter().zip(widths).any(|(s, w)| s.len() != w.len())
+                || !widths.iter().flatten().all(|w| w.is_finite() && *w > 0.0)
+            {
+                return Err(bad("drawing (a width for every point, each above zero)"));
+            }
+            // The widest point reaches furthest past the stroke.
+            let widest = widths.iter().flatten().fold(1.0f64, |m, w| m.max(w.min(appearance::MAX_INK_WIDTH_FACTOR)));
+            grow(ink_bounds(strokes).unwrap_or_default(), half * widest + 1.0)
+        }
         // A new cloud has intensity 1 (`/BE /I 1`).
         Shape::Polygon { vertices, cloud } => polygon_rect(vertices, style.width, cloud.then_some(1.0))?,
         Shape::PolyLine { vertices, start, end } => {
@@ -178,7 +192,8 @@ fn subject(shape: &Shape) -> &'static str {
         Shape::Line { start: LineEnding::None, end: LineEnding::OpenArrow, .. } => "Arrow",
         Shape::Line { .. } => "Line",
         Shape::FreehandHighlight { .. } => "Freehand Highlight",
-        Shape::Ink { .. } => "Pencil",
+        Shape::Ink { .. } | Shape::PressureInk { highlight: false, .. } => "Pencil",
+        Shape::PressureInk { highlight: true, .. } => "Freehand Highlight",
         Shape::TextBox { .. } => "Text Box",
         Shape::Typewriter { .. } => "Typewriter",
         Shape::Mark { mark, .. } => mark.label(),
@@ -412,13 +427,9 @@ pub fn add_annotation(doc: &mut Document, new: &NewAnnotation, meta: &Meta) -> R
                 }
             }
         }
-        Shape::Ink { strokes } | Shape::FreehandHighlight { strokes } | Shape::Signature { strokes } => {
+        Shape::Ink { .. } | Shape::FreehandHighlight { .. } | Shape::Signature { .. } | Shape::PressureInk { .. } => {
             d.set(b"C".to_vec(), rgb(style.color));
-            let list = strokes.iter().filter(|s| !s.is_empty()).map(|s| num_array(&s.concat())).collect();
-            d.set(b"InkList".to_vec(), Object::Array(list));
-            if matches!(&new.shape, Shape::FreehandHighlight { .. }) {
-                d.set(b"IT".to_vec(), Object::name("FreehandHighlight"));
-            }
+            set_ink_lists(&mut d, &new.shape);
             border(&mut d);
         }
         Shape::Polygon { vertices, cloud } => {
@@ -643,4 +654,24 @@ pub fn orient_image_stamp(doc: &mut Document, page: usize, index: usize, rotatio
     stream.dict.set(b"Matrix".to_vec(), num_array(&matrix));
     doc.set(normal, Object::Stream(stream));
     Ok(())
+}
+
+/// A drawing's `/InkList` (its non-empty strokes), a pressure drawing's `/PCWidths` beside it
+/// (one width per point, as a multiple of `/BS /W`), and the freehand highlighter's intent.
+fn set_ink_lists(d: &mut Dict, shape: &Shape) {
+    let (strokes, widths, highlight) = match shape {
+        Shape::Ink { strokes } | Shape::Signature { strokes } => (strokes, None, false),
+        Shape::FreehandHighlight { strokes } => (strokes, None, true),
+        Shape::PressureInk { strokes, widths, highlight } => (strokes, Some(widths), *highlight),
+        _ => return,
+    };
+    let kept = || strokes.iter().enumerate().filter(|(_, s)| !s.is_empty());
+    d.set(b"InkList".to_vec(), Object::Array(kept().map(|(_, s)| num_array(&s.concat())).collect()));
+    if let Some(widths) = widths {
+        let w = kept().map(|(i, _)| num_array(&appearance::stored_widths(widths.get(i).map_or(&[][..], Vec::as_slice)))).collect();
+        d.set(b"PCWidths".to_vec(), Object::Array(w));
+    }
+    if highlight {
+        d.set(b"IT".to_vec(), Object::name("FreehandHighlight"));
+    }
 }

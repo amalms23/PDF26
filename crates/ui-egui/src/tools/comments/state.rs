@@ -80,6 +80,8 @@ pub(crate) struct Settling {
     pub page: usize,
     pub tool: CommentTool,
     pub points: Vec<[f64; 2]>,
+    /// A pressure stroke's width at each point (a multiple of the tool's); empty: one width.
+    pub widths: Vec<f64>,
     /// Frame time (seconds) at release; a raster that never arrives must not leave a ghost.
     pub since: f64,
     /// Its annotation is in the document, so a raster of the page from now on draws it. Until
@@ -100,8 +102,6 @@ pub(crate) struct Hold {
     pub snap: Option<super::snap::Snap>,
 }
 
-/// How long the pen rests at the end of a stroke before it snaps to a shape, in seconds.
-pub(super) const HOLD_SECS: f64 = 0.5;
 /// How far it may drift while resting, in screen points.
 pub(super) const HOLD_SLOP: f32 = 4.0;
 
@@ -112,7 +112,7 @@ const SETTLE_MAX: usize = 16;
 
 impl CommentView {
     /// Remember a released drag drawing so it stays on screen until its page is re-rendered.
-    pub(crate) fn settle(&mut self, now: f64, page: usize, tool: CommentTool, points: &[[f64; 2]]) {
+    pub(crate) fn settle(&mut self, now: f64, page: usize, tool: CommentTool, points: &[[f64; 2]], widths: &[f64]) {
         if !matches!(
             tool,
             CommentTool::Ink | CommentTool::FreehandHighlight | CommentTool::Line | CommentTool::Arrow | CommentTool::Rectangle | CommentTool::Oval
@@ -123,7 +123,7 @@ impl CommentView {
         if self.settling.len() >= SETTLE_MAX {
             self.settling.remove(0);
         }
-        self.settling.push(Settling { page, tool, points: points.to_vec(), since: now, committed: false });
+        self.settling.push(Settling { page, tool, points: points.to_vec(), widths: widths.to_vec(), since: now, committed: false });
     }
 
     /// How many released drawings are still painted from their points (waiting for a raster).
@@ -176,6 +176,11 @@ pub struct CommentView {
     /// A pen stroke being drawn held still: where and since when, and the shape it snapped to
     /// ([`super::snap`]), which its release draws instead of the stroke.
     pub(crate) hold: Option<Hold>,
+    /// The freehand stroke being drawn: its pen filter, widths and prediction ([super::pen]).
+    pub(crate) pen: Option<super::pen::PenTrack>,
+    /// The pen's samples from its press until egui calls it a drag: the stroke starts with them,
+    /// so its first few points are where the pen went, not a straight line to where the drag began.
+    pub(crate) pen_lead: Vec<super::pen::PenSample>,
     /// Drawings just released: shown from their points until the page raster that includes the
     /// committed annotation arrives, so the stroke never vanishes in between (#1858).
     pub(crate) settling: Vec<Settling>,

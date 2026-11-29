@@ -3,10 +3,11 @@ use super::geometry::{
     reshapable, reshape_for, resizable, resized, snapped_caret,
 };
 use super::lasso::lassoed;
-use super::paint::{closes_at, drawn_shape, edit_anchor, erase, moves_box_only, new_comment};
+use super::paint::{closes_at, drawn_shape, drawn_stroke, edit_anchor, erase, moves_box_only, new_comment};
+use super::pen::{MIN_STEP, PenSample, PenTrack};
 use super::popups::has_popup;
 use super::snap::{Snap, recognise};
-use super::state::{Composer, ComposerKind, Gesture, HOLD_SECS, HOLD_SLOP, Hold, PageCx};
+use super::state::{Composer, ComposerKind, Gesture, HOLD_SLOP, Hold, PageCx};
 use super::{Annotation, CommentPrefs, CommentTool, CommentView, DocInfo, DocView, Edit, Pos2, QuickTool, Rect, Shape, vec2};
 use crate::page_cursor::{Layer, Subject};
 use crate::page_keys::PageKeys;
@@ -514,11 +515,18 @@ impl Gestures<'_> {
         if over_page {
             view.cursor.claim(Layer::ToolArea, egui::CursorIcon::Crosshair);
         }
+        gather_lead(cv, cx, pressed_here);
         if cx.ptr.drag_started
             && pressed_here
             && let Some(o) = origin
         {
-            cv.gesture = Some(Gesture::Draw { page: cx.page, tool, points: vec![cx.to_user(o)] });
+            let lead = std::mem::take(&mut cv.pen_lead);
+            let mut points = vec![cx.to_user(o)];
+            // A freehand stroke starts its pen where it was pressed, at the press's pressure,
+            // and goes on through the samples before the drag began.
+            let now = ui.input(|i| i.time);
+            cv.pen = freehand(cx, tool).then(|| start_pen(cx, tool, page_rect, o, &lead, &mut points, now));
+            cv.gesture = Some(Gesture::Draw { page: cx.page, tool, points });
             cv.hold = None;
             cv.select(None);
         }
@@ -537,20 +545,30 @@ impl Gestures<'_> {
                 let level = points.first().is_some_and(|f| (u[1] - f[1]).abs() <= 0.08 * (u[0] - f[0]).abs());
                 let to = if level { points.first().map_or(u, |f| [u[0], f[1]]) } else { held(points.first(), u, shift) };
                 points.push(to);
-            } else if matches!(*tool, CommentTool::Ink | CommentTool::FreehandHighlight | CommentTool::Eraser) {
+            } else if *tool == CommentTool::Eraser {
+                // The eraser rubs where the pointer went, every sample of it.
+                for s in frame_samples(cx, p) {
+                    let s = clamp_to(page_rect, s.pos);
+                    if points.last().is_none_or(|l| cx.to_screen(*l).distance(s) >= 1.0) {
+                        points.push(cx.to_user(s));
+                    }
+                }
+            } else if matches!(*tool, CommentTool::Ink | CommentTool::FreehandHighlight) {
                 // A stroke that snapped to a shape keeps it; the pen moving on changes nothing.
                 let snapped = cv.hold.as_ref().is_some_and(|h| h.snap.is_some());
-                let last = points.last().map(|l| cx.to_screen(*l)).unwrap_or(p);
-                let d = last.distance(p);
-                if d >= 1.0 && !snapped {
-                    // Steady the pen as it is sampled: a slow move, where the hand's tremor
-                    // shows, is eased toward the pen; a quick one follows it at once. (The pen's
-                    // last place is added when it lifts.)
-                    let ease = if *tool == CommentTool::Eraser { 1.0 } else { (0.35 + d / 24.0).min(1.0) };
-                    points.push(cx.to_user(last + (p - last) * ease));
+                let pen = &cx.prefs.pen;
+                let varies = pen.varies(*tool == CommentTool::FreehandHighlight);
+                let track = cv.pen.get_or_insert_with(|| PenTrack::new(now));
+                if !snapped {
+                    // Every sample of the frame, not just where the pen is now: a stylus reports
+                    // several a frame. Points already drawn never move.
+                    pen_points(cx, page_rect, track, points, &frame_samples(cx, p), now, varies);
+                    track.predicted = track.ahead(pen).into_iter().map(|q| cx.to_user(clamp_to(page_rect, q))).collect();
+                } else {
+                    track.predicted.clear();
                 }
-                if *tool != CommentTool::Eraser {
-                    rest(&mut cv.hold, *tool, points, p, now);
+                if pen.snap_shapes {
+                    rest(&mut cv.hold, *tool, points, p, now, pen.snap_hold);
                     // Holding still sends no events: wake up to see the pen has rested.
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
                 }
@@ -566,13 +584,17 @@ impl Gestures<'_> {
         {
             cv.gesture = None;
             let snap = cv.hold.take().and_then(|h| h.snap);
-            // The stroke ends where the pen lifted, past what the steadying held back.
-            let freehand = matches!(tool, CommentTool::Ink | CommentTool::FreehandHighlight)
-                && !(tool == CommentTool::FreehandHighlight && cx.prefs.straight_marker);
-            if freehand && let Some(p) = pointer {
+            let track = cv.pen.take();
+            let mut widths = track.map(|t| t.widths).unwrap_or_default();
+            // The stroke ends exactly where the pen lifted: a smoothed one, a little behind a
+            // quick pen, finishes its last stretch (no point already drawn moves).
+            if freehand(cx, tool)
+                && let Some(p) = pointer
+            {
                 let end = clamp_to(page_rect, p);
-                if points.last().is_some_and(|l| cx.to_screen(*l).distance(end) >= 0.5) {
+                if points.last().is_some_and(|l| cx.to_screen(*l).distance(end) >= MIN_STEP) {
                     points.push(cx.to_user(end));
+                    widths.push(widths.last().copied().unwrap_or(1.0));
                 }
             }
             if tool == CommentTool::Eraser {
@@ -584,10 +606,15 @@ impl Gestures<'_> {
                     (Snap::Line { from, to }, CommentTool::FreehandHighlight) => Shape::FreehandHighlight { strokes: vec![vec![*from, *to]] },
                     _ => snap.shape(),
                 };
-                cv.settle(now, page, tool, &snap.outline());
+                cv.settle(now, page, tool, &snap.outline(), &[]);
                 view.pending_edit = Some(new_comment(cx, tool, shape, String::new()));
+            } else if freehand(cx, tool) {
+                if let Some((shape, points, widths)) = drawn_stroke(cx, tool, &points, &widths) {
+                    cv.settle(now, page, tool, &points, &widths);
+                    view.pending_edit = Some(new_comment(cx, tool, shape, String::new()));
+                }
             } else if let Some(shape) = drawn_shape(tool, &points) {
-                cv.settle(now, page, tool, &points);
+                cv.settle(now, page, tool, &points, &[]);
                 view.pending_edit = Some(new_comment(cx, tool, shape, String::new()));
             }
         }
@@ -598,12 +625,18 @@ impl Gestures<'_> {
             && self.clicked()
             && over_page
             && let Some(p) = pointer
-            && let Some(shape) = drawn_shape(tool, &[cx.to_user(p)])
         {
-            cv.select(None);
-            let now = ui.input(|i| i.time);
-            cv.settle(now, cx.page, tool, &[cx.to_user(p)]);
-            view.pending_edit = Some(new_comment(cx, tool, shape, String::new()));
+            // As wide as the pen pressed (or a press's width without pressure).
+            let pressure = cx.ptr.samples.last().and_then(|s| s.pressure);
+            let mut track = PenTrack::new(ui.input(|i| i.time));
+            let varies = cx.prefs.pen.varies(tool == CommentTool::FreehandHighlight);
+            let width = track.feed(&[PenSample { pos: p, pressure }], ui.input(|i| i.time), &cx.prefs.pen, varies).first().map_or(1.0, |(_, w)| *w);
+            if let Some((shape, points, widths)) = drawn_stroke(cx, tool, &[cx.to_user(p)], &[width]) {
+                cv.select(None);
+                let now = ui.input(|i| i.time);
+                cv.settle(now, cx.page, tool, &points, &widths);
+                view.pending_edit = Some(new_comment(cx, tool, shape, String::new()));
+            }
         }
         true
     }
@@ -855,14 +888,72 @@ impl Gestures<'_> {
     }
 }
 
+/// Keeps the pen's samples from its press until egui calls it a drag, on the press's page
+/// (`pressed_here`), at most [`LEAD_CAP`]; they go once the button is up or a gesture began.
+fn gather_lead(cv: &mut CommentView, cx: &PageCx<'_>, pressed_here: bool) {
+    if !cx.ptr.primary_down || cv.gesture.is_some() {
+        cv.pen_lead.clear();
+    } else if pressed_here && !cx.ptr.drag_started && cv.pen_lead.len() < LEAD_CAP {
+        let room = LEAD_CAP - cv.pen_lead.len();
+        cv.pen_lead.extend(cx.ptr.samples.iter().take(room).copied());
+    }
+}
+
+/// The pen of a freehand stroke pressed at `o` (on screen) with `tool`: it starts there, at the
+/// press's pressure, and goes on through the samples before the drag began (`lead`), adding
+/// their points to `points`.
+fn start_pen(cx: &PageCx<'_>, tool: CommentTool, page_rect: Rect, o: Pos2, lead: &[PenSample], points: &mut Vec<[f64; 2]>, now: f64) -> PenTrack {
+    let mut track = PenTrack::new(now);
+    let pressure = lead.first().or(cx.ptr.samples.first()).and_then(|s| s.pressure);
+    let varies = cx.prefs.pen.varies(tool == CommentTool::FreehandHighlight);
+    let first = track.feed(&[PenSample { pos: o, pressure }], now, &cx.prefs.pen, varies);
+    track.widths = vec![first.first().map_or(1.0, |(_, w)| *w)];
+    pen_points(cx, page_rect, &mut track, points, lead, now, varies);
+    track
+}
+
+/// Feeds `samples` (on screen, held to `page_rect`) to the pen and adds the points it draws to
+/// `points` (user space), each with its width in the pen's widths. A sample closer than
+/// [`MIN_STEP`] to the last point adds none, but pressing harder there still widens it.
+fn pen_points(cx: &PageCx<'_>, page_rect: Rect, track: &mut PenTrack, points: &mut Vec<[f64; 2]>, samples: &[PenSample], now: f64, varies: bool) {
+    let samples: Vec<PenSample> = samples.iter().map(|s| PenSample { pos: clamp_to(page_rect, s.pos), pressure: s.pressure }).collect();
+    for (at, width) in track.feed(&samples, now, &cx.prefs.pen, varies) {
+        if points.last().is_none_or(|l| cx.to_screen(*l).distance(at) >= MIN_STEP) {
+            points.push(cx.to_user(at));
+            track.widths.push(width);
+        } else if let Some(w) = track.widths.last_mut() {
+            *w = w.max(width);
+        }
+    }
+    track.widths.resize(points.len(), track.widths.last().copied().unwrap_or(1.0));
+}
+
+/// The most samples kept from a press until it is a drag.
+const LEAD_CAP: usize = 256;
+
+/// Whether `tool` draws a freehand stroke with the pen ([`super::pen`]): the pen, and the
+/// highlighter unless it draws straight lines.
+fn freehand(cx: &PageCx<'_>, tool: CommentTool) -> bool {
+    match tool {
+        CommentTool::Ink => true,
+        CommentTool::FreehandHighlight => !cx.prefs.straight_marker,
+        _ => false,
+    }
+}
+
+/// This frame's pointer samples on the pages, or where the pointer is (`p`) when there are none.
+fn frame_samples(cx: &PageCx<'_>, p: Pos2) -> Vec<PenSample> {
+    if cx.ptr.samples.is_empty() { vec![PenSample { pos: p, pressure: None }] } else { cx.ptr.samples.clone() }
+}
+
 /// The pen at `p` (on screen) at time `now`, drawing `points` with `tool`: once it has rested
-/// [`HOLD_SECS`] within [`HOLD_SLOP`], the stroke snaps to the shape it looks like (the
+/// `secs` (Preferences ▸ Stylus) within [`HOLD_SLOP`], the stroke snaps to the shape it looks like (the
 /// highlighter to a straight line only), and keeps it until it is released.
-fn rest(hold: &mut Option<Hold>, tool: CommentTool, points: &[[f64; 2]], p: Pos2, now: f64) {
+fn rest(hold: &mut Option<Hold>, tool: CommentTool, points: &[[f64; 2]], p: Pos2, now: f64, secs: f64) {
     match hold {
         Some(h) if h.snap.is_some() => {}
         Some(h) if h.at.distance(p) <= HOLD_SLOP => {
-            if !h.tried && now - h.since >= HOLD_SECS {
+            if !h.tried && now - h.since >= secs {
                 h.tried = true;
                 h.snap = recognise(points).filter(|s| tool == CommentTool::Ink || matches!(s, Snap::Line { .. }));
             }

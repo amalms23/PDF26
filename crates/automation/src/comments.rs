@@ -399,7 +399,27 @@ impl Automation {
                                 .collect::<Result<Vec<_>>>()
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    if kind == "freehand_highlight" { Shape::FreehandHighlight { strokes } } else { Shape::Ink { strokes } }
+                    let highlight = kind == "freehand_highlight";
+                    // Optional pen pressure: a width for every point, as a multiple of the style's.
+                    match a.get("widths") {
+                        None | Some(serde_json::Value::Null) if highlight => Shape::FreehandHighlight { strokes },
+                        None | Some(serde_json::Value::Null) => Shape::Ink { strokes },
+                        Some(w) => {
+                            let bad = || {
+                                ToolError::InvalidArgs(
+                                    "widths must be an array with, per stroke, one number above zero for each of its points".into(),
+                                )
+                            };
+                            let widths: Vec<Vec<f64>> = serde_json::from_value(w.clone()).map_err(|_| bad())?;
+                            if widths.len() != strokes.len()
+                                || strokes.iter().zip(&widths).any(|(s, w)| s.len() != w.len())
+                                || !widths.iter().flatten().all(|w| w.is_finite() && *w > 0.0)
+                            {
+                                return Err(bad());
+                            }
+                            Shape::PressureInk { strokes, widths, highlight }
+                        }
+                    }
                 }
                 "polygon" | "cloud" | "polyline" => {
                     let wrong = || ToolError::InvalidArgs(format!("{kind} needs `points`: an array of [x, y] points"));

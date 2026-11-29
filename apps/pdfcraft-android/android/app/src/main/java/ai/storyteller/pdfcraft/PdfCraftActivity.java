@@ -350,6 +350,12 @@ public class PdfCraftActivity extends GameActivity {
     private boolean palm;
     /** Only the stylus marks the page: the app's setting, which `touchTool` keeps up to date. */
     private volatile boolean stylusOnly = true;
+    /**
+     * The pen's samples reach the app as they come, not gathered once a frame (the app's
+     * Low-latency pen setting, which `touchTool` keeps up to date): a stylus samples at 240 Hz
+     * or more, and each sample becomes a point of the stroke as soon as it is reported.
+     */
+    private volatile boolean unbufferedPen = true;
 
     private static boolean isStylus(MotionEvent e, int index) {
         int tool = e.getToolType(index);
@@ -457,6 +463,11 @@ public class PdfCraftActivity extends GameActivity {
         int s = firstStylus(e);
         if (s >= 0) {
             sawStylus(action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL);
+            if (unbufferedPen && (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE)) {
+                // Asked during the dispatch of the pen's down (or a move, after a setting
+                // change): until it lifts, the window delivers each of its samples at once.
+                getWindow().getDecorView().requestUnbufferedDispatch(e);
+            }
             boolean down = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN;
             boolean penMoved = e.getActionIndex() == s;
             if (down && penMoved) {
@@ -535,8 +546,10 @@ public class PdfCraftActivity extends GameActivity {
      * side button), "0" a finger. `stylusOnly`
      * is the app's Stylus only setting ("1" on), which palm rejection follows.
      */
-    public String touchTool(String stylusOnly) {
-        this.stylusOnly = "1".equals(stylusOnly);
+    public String touchTool(String settings) {
+        // "1" or "0" for Stylus only, then (newer apps) "1" or "0" for Low-latency pen.
+        this.stylusOnly = settings != null && settings.startsWith("1");
+        this.unbufferedPen = settings == null || settings.length() < 2 || settings.charAt(1) == '1';
         return Integer.toString(lastDownKind);
     }
 

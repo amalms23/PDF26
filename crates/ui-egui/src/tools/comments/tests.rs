@@ -900,34 +900,38 @@ fn comment_marker_wins_over_an_overlapping_body_for_pick_and_hover() {
 }
 
 #[test]
-fn pen_strokes_are_smoothed_but_keep_their_ends() {
-    // A zigzag: every other point a pixel off the line.
+fn pen_strokes_are_saved_exactly_as_drawn() {
+    use super::pen::{Fidelity, PenSettings, finish};
+    let pen = PenSettings::default();
+    // A zigzag: every other point a pixel off the line. Nothing is eased: the jitter the hand
+    // drew is the stroke (smoothing is the user's choice, and happens as the pen moves).
     let zigzag: Vec<[f64; 2]> = (0..20).map(|i| [f64::from(i) * 4.0, if i % 2 == 0 { 0.0 } else { 1.0 }]).collect();
-    let smooth = super::paint::smooth_stroke(&zigzag);
-    assert_eq!(smooth.first(), zigzag.first());
-    assert_eq!(smooth.last(), zigzag.last());
-    let wobble = |s: &[[f64; 2]]| s.windows(2).map(|w| (w[1][1] - w[0][1]).abs()).fold(0.0, f64::max);
-    // Between the ends, which stay where the pen touched and lifted.
-    let inner = &smooth[1..smooth.len() - 1];
-    assert!(wobble(inner) < wobble(&zigzag) / 2.0, "the jitter is eased: {}", wobble(inner));
-    // A dot and a dash stay as they are; points that aren't numbers are dropped.
-    assert_eq!(super::paint::smooth_stroke(&[[1.0, 2.0]]), vec![[1.0, 2.0]]);
-    assert_eq!(super::paint::smooth_stroke(&[[0.0, 0.0], [f64::NAN, 1.0], [3.0, 3.0]]), vec![[0.0, 0.0], [3.0, 3.0]]);
-    // A very long stroke is capped.
-    let long: Vec<[f64; 2]> = (0..20_000).map(|i| [f64::from(i), 0.0]).collect();
-    assert!(super::paint::smooth_stroke(&long).len() <= super::paint::MAX_STROKE_POINTS + 1);
+    let (saved, widths) = finish(&zigzag, &[], &pen, false, 1.0, super::paint::MAX_STROKE_POINTS);
+    assert_eq!(saved, zigzag);
+    assert_eq!(widths, None, "one width: a plain drawing");
+    // A dot stays as it is; points that aren't numbers are dropped.
+    assert_eq!(finish(&[[1.0, 2.0]], &[], &pen, false, 1.0, 10).0, vec![[1.0, 2.0]]);
+    assert_eq!(finish(&[[0.0, 0.0], [f64::NAN, 1.0], [3.0, 3.0]], &[], &pen, false, 1.0, 10).0, vec![[0.0, 0.0], [3.0, 3.0]]);
+    // A very long stroke is capped, and keeps its last point.
+    let long: Vec<[f64; 2]> = (0..20_000).map(|i| [f64::from(i), f64::from(i % 3)]).collect();
+    let capped = finish(&long, &[], &PenSettings { fidelity: Fidelity::Exact, ..pen.clone() }, false, 1.0, super::paint::MAX_STROKE_POINTS).0;
+    assert!(capped.len() <= super::paint::MAX_STROKE_POINTS + 1, "{}", capped.len());
+    assert_eq!(capped.last(), long.last());
 }
 
 #[test]
-fn pen_strokes_keep_their_corners_and_shed_points_they_do_not_need() {
-    // A "v" sampled every point: its tip is a corner the hand meant, and stays sharp.
+fn pen_strokes_keep_their_corners_and_shed_only_invisible_points() {
+    use super::pen::{Fidelity, PenSettings, finish};
+    let fine = PenSettings::default();
+    assert_eq!(fine.fidelity, Fidelity::Fine);
+    // A "v" sampled every point keeps its tip exactly.
     let v: Vec<[f64; 2]> = (0..=40).map(f64::from).map(|x| [x, (x - 20.0).abs() * 2.0]).collect();
-    let smooth = super::paint::smooth_stroke(&v);
-    let tip = smooth.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
-    assert!(tip < 0.5, "the point of the v stays at the bottom: {tip}");
-    // Its straight sides need only their ends: a page of writing stays small.
-    assert!(smooth.len() <= 5, "{} points: {smooth:?}", smooth.len());
-    // A long straight line keeps its two ends.
+    let saved = finish(&v, &[], &fine, false, 1.0, 8000).0;
+    assert!(saved.contains(&[20.0, 0.0]), "the point of the v stays: {saved:?}");
+    // A straight line needs only its ends.
     let line: Vec<[f64; 2]> = (0..500).map(|i| [f64::from(i) * 0.5, 10.0]).collect();
-    assert_eq!(super::paint::smooth_stroke(&line), vec![[0.0, 10.0], [249.5, 10.0]]);
+    assert_eq!(finish(&line, &[], &fine, false, 1.0, 8000).0, vec![[0.0, 10.0], [249.5, 10.0]]);
+    // Exact keeps even those.
+    let exact = PenSettings { fidelity: Fidelity::Exact, ..fine };
+    assert_eq!(finish(&line, &[], &exact, false, 1.0, 8000).0.len(), 500);
 }

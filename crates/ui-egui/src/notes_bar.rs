@@ -244,6 +244,10 @@ pub(crate) fn show(ui: &mut egui::Ui, app: &mut PdfCraftApp, cell: f32, popup_al
         if ui.add(crate::widgets::checkbox(&mut stylus_only, tl!("Stylus only: fingers scroll"))).changed() {
             app.stylus_only = stylus_only;
         }
+        if ui.add(egui::Button::new(tl!("Stylus settings…")).min_size(row)).clicked() {
+            app.execute("app.stylus_settings");
+            ui.close();
+        }
         ui.separator();
         for tool in [CommentTool::Line, CommentTool::Arrow, CommentTool::Rectangle, CommentTool::Oval, CommentTool::Note, CommentTool::Highlight] {
             if ui.add(egui::Button::new(tl!(tool.label())).min_size(row)).clicked() {

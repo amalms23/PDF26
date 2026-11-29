@@ -236,6 +236,7 @@ impl PdfCraftApp {
                 }
             }
             "app.preferences" => self.dialog = Some(Dialog::Preferences),
+            "app.stylus_settings" => self.dialog = Some(Dialog::Stylus),
             "protect.remove_hidden" => self.open_remove_hidden(),
             "print.dialog" => self.open_print(),
             "optimize.advanced" => self.dialog = Some(Dialog::Optimize),

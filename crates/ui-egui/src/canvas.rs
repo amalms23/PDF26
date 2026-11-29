@@ -1374,6 +1374,8 @@ struct PageEnv<'a> {
     info: &'a DocInfo,
     /// The Animation effects preference as it applies now (full screen's transitions follow it).
     animates: bool,
+    /// The touch on the page is a finger: its pressure readings (a fingertip's size) are no pen's.
+    finger: bool,
     initials: &'a Option<crate::fill_sign::SavedSig>,
     key_scroll: f32,
     key_side: f32,
@@ -1905,7 +1907,12 @@ fn draw_pages(
     view.screen_xforms.clear();
     // The pointer as the pages see it: nothing over them (a dialog from the frame it opens),
     // or a press they hold. The page modules read it rather than egui's raw pointer state.
-    let ptr = PagePointer::read(ui, &resp, modal);
+    let mut ptr = PagePointer::read(ui, &resp, modal);
+    if env.finger {
+        for s in &mut ptr.samples {
+            s.pressure = None;
+        }
+    }
     cancel_on_escape(ui.ctx(), view, &ptr);
     view.router.settle(ptr.any_down, !ptr.edges.is_empty());
     // A new press is no longer the last one's, wherever it lands (the page it is on gives it
@@ -3497,6 +3504,7 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
         added: &added,
         allowed,
         animates,
+        finger: app.touch_is_stylus == Some(false),
         author: &author,
         auto_delta,
         avail,

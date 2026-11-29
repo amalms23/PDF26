@@ -2674,6 +2674,37 @@ fn freehand_highlight_through_tools() {
     assert_eq!(ok(&mut a, "comment_list", json!({ "doc": doc }))["count"], 0);
 }
 
+/// Pen pressure through the tools: `widths` makes a drawing whose width follows the pen, saved
+/// with its widths, and is refused unless there is one width above zero per point.
+#[test]
+fn pressure_ink_through_tools() {
+    let dir = workdir("pressure-ink");
+    let mut a = auto(&dir);
+    let doc = ok(&mut a, "doc_open", json!({ "path": "a.pdf" }))["doc"].as_u64().unwrap();
+    ok(
+        &mut a,
+        "comment_add",
+        json!({ "doc": doc, "page": 1, "type": "ink", "width": 3,
+        "strokes": [[[20, 100], [60, 90], [100, 110]]], "widths": [[0.4, 1.8, 0.9]] }),
+    );
+    let list = ok(&mut a, "comment_list", json!({ "doc": doc }));
+    assert_eq!(list["count"], 1);
+    assert_eq!(list["comments"][0]["type"], "Ink");
+    for bad in [json!([[1.0, 1.0]]), json!([[1.0, 0.0, 1.0]]), json!("wide")] {
+        let e = err(
+            &mut a,
+            "comment_add",
+            json!({ "doc": doc, "page": 1, "type": "ink", "strokes": [[[20, 100], [60, 90], [100, 110]]], "widths": bad }),
+        );
+        assert!(e.to_string().contains("widths"), "{e}");
+    }
+    ok(&mut a, "doc_save", json!({ "doc": doc, "path": "pressure.pdf" }));
+    let reopened = ok(&mut a, "doc_open", json!({ "path": "pressure.pdf" }))["doc"].as_u64().unwrap();
+    let saved = ok(&mut a, "comment_list", json!({ "doc": reopened }));
+    assert_eq!(saved["comments"][0]["type"], "Ink", "the drawing is saved");
+    assert_eq!(ok(&mut a, "edit_undo", json!({ "doc": doc }))["undone"], "Add drawing");
+}
+
 fn add_comment_examples(a: &mut Automation, doc: u64) -> String {
     // "Page 2" sits at y = 150 (user space) = 150 from the top of the 300 pt page.
     let hl = ok(a, "comment_add", json!({ "doc": doc, "page": 2, "type": "highlight", "find": "page 2", "contents": "check", "author": "Ada" }));

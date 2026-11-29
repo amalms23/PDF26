@@ -21,6 +21,7 @@ pub(super) mod printer_marks_ui;
 mod prompts;
 pub(super) mod protect;
 pub(super) mod standards_ui;
+mod stylus_pad;
 pub(super) mod word_count_ui;
 
 #[cfg(test)]
@@ -175,6 +176,15 @@ fn dialog_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, dialog: Dialog, req: &m
     match dialog {
         Dialog::WordCount => {
             req.close = crate::word_count_ui::body(ui, app);
+        }
+        Dialog::Stylus => {
+            ui.label(egui::RichText::new(tl!("Stylus")).font(theme::semibold(18.0)).color(t.text));
+            ui.add_space(10.0);
+            let max =
+                (ui.ctx().content_rect().height() - 120.0 - preferences::PREFERENCES_BUTTON_ROW - 40.0).max(preferences::PREFERENCES_MIN_SCROLL);
+            preferences_scroll(ui, max, |ui| preferences::card_stylus(ui, app, &t, &mut preferences::PrefSearchContext::new("", false)));
+            req.close = preferences::preferences_buttons(ui);
+            return false;
         }
         Dialog::CreateImages => {
             let (go, cancel) = crate::create_ui::image_import_body(ui, app);

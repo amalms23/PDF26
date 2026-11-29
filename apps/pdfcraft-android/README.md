@@ -35,7 +35,9 @@ on Android phones and tablets, through egui's Android support and a GameActivity
 - **Notes toolbar** (`crates/ui-egui/src/notes_bar.rs`), across the top: Undo, Redo, Select,
   Hand, Pen, Highlighter, Eraser, Text, Lasso, the current tool's colours and three sizes, Add
   page (blank, lined, grid or dotted, after the page in view), Find text, Save, Share and a ⋯
-  menu (Save as, Full screen, Document properties, Stylus only, shapes, sticky note). Pen and highlighter strokes are smoothed when they finish.
+  menu (Save as, Full screen, Document properties, Stylus only, shapes, sticky note). Pen strokes go exactly where the pen went, every stylus sample of them, with a width that follows
+  the pen's pressure; Stylus settings… (in the same menu, and Preferences ▸ Stylus) has smoothing, the pressure
+  response, prediction, tapering, saved detail, hold-to-shape and low-latency input, and a pad to try them on.
 - **Share**: hands the open PDF, with its unsaved changes, to Android's share sheet (mail, Drive,
   Messages, Print…). The document itself stays unsaved; the copy is written under `cache/share/`,
   served to the other app by a FileProvider, and cleared an hour later.

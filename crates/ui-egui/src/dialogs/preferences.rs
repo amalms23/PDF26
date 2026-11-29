@@ -527,6 +527,7 @@ pub(crate) fn preferences_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tok
     let title4 = tl!("Comment");
     preference_card(ui, t, title4, Some("message-square-text"), &mut ctx, |ui, ctx| {
         card_identity(ui, app, t, ctx);
+        card_stylus_summary(ui, app, t, ctx);
     });
     ui.add_space(12.0);
 
@@ -892,6 +893,97 @@ fn card_identity(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, ctx: &mut
         ui.add(crate::widgets::line(&mut app.comment_prefs.author).desired_width(240.0).char_limit(crate::MAX_AUTHOR_CHARS)).labelled_by(label.id);
     });
     ctx.checkbox(ui, &mut app.comment_prefs.hide_empty_highlight_hover, tl!("Hide hover previews for highlights without comment text"), t);
+}
+
+/// The pen's main choices in the Comment card of Preferences, and the way to all of them (the
+/// Stylus dialog, [`card_stylus`]).
+fn card_stylus_summary(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, ctx: &mut PrefSearchContext) {
+    use crate::comments::Smoothing;
+    let pen = &mut app.comment_prefs.pen;
+    ui.horizontal(|ui| {
+        ctx.label_primary(ui, tl!("Pen smoothing"), t);
+        let opts: Vec<(Smoothing, &str)> = Smoothing::ALL.iter().map(|s| (*s, tl_ctx!("pen smoothing", s.label()))).collect();
+        ctx.pill_choice(ui, t, &mut pen.smoothing, &opts);
+    });
+    ui.horizontal(|ui| {
+        ctx.checkbox(ui, &mut pen.pressure, tl!("Pen width follows pressure"), t);
+        if ui.button(tl!("All stylus settings…")).clicked() {
+            app.dialog = Some(crate::Dialog::Stylus);
+        }
+    });
+}
+
+/// Content for the Stylus dialog: every choice of how the pen draws (`PenSettings`), the Stylus
+/// only setting, a pad to try them on, and a way back to the defaults.
+pub(crate) fn card_stylus(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, ctx: &mut PrefSearchContext) {
+    use crate::comments::{Fidelity, PenSettings, Prediction, PressureCurve, SNAP_HOLD_RANGE, Smoothing};
+    let pen = &mut app.comment_prefs.pen;
+
+    ui.horizontal(|ui| {
+        ctx.label_primary(ui, tl!("Smoothing"), t);
+        let opts: Vec<(Smoothing, &str)> = Smoothing::ALL.iter().map(|s| (*s, tl_ctx!("pen smoothing", s.label()))).collect();
+        ctx.pill_choice(ui, t, &mut pen.smoothing, &opts);
+    });
+    ctx.label_secondary(ui, tl!("Off draws exactly where the pen went. Light to Strong steady a shaky hand; a point once drawn never moves."), t);
+    ui.add_space(8.0);
+
+    ctx.checkbox(ui, &mut pen.pressure, tl!("Pen width follows pressure"), t);
+    ui.add_enabled_ui(pen.pressure || pen.highlighter_pressure, |ui| {
+        ui.horizontal(|ui| {
+            ctx.label_primary(ui, tl!("Pressure response"), t);
+            let opts: Vec<(PressureCurve, &str)> = PressureCurve::ALL.iter().map(|c| (*c, tl_ctx!("pressure response", c.label()))).collect();
+            ctx.pill_choice(ui, t, &mut pen.curve, &opts);
+        });
+        ui.horizontal(|ui| {
+            let label = ctx.label_primary(ui, tl!("Width range"), t);
+            let mut percent = (pen.range * 100.0).round();
+            if ui.add(egui::Slider::new(&mut percent, 0.0..=100.0).suffix(" %").step_by(5.0)).labelled_by(label.id).changed() {
+                pen.range = (percent / 100.0).clamp(0.0, 1.0);
+            }
+        });
+        ctx.label_secondary(ui, tl!("Soft widens with a light touch, Firm needs a firm press. The tool's width is drawn at half pressure."), t);
+    });
+    ctx.checkbox(ui, &mut pen.highlighter_pressure, tl!("Highlighter width follows pressure"), t);
+    ctx.checkbox(ui, &mut pen.simulate, tl!("Without pressure, quick strokes draw thinner"), t);
+    ctx.checkbox(ui, &mut pen.taper, tl!("Taper the start and end of strokes"), t);
+    ui.add_space(8.0);
+
+    ui.horizontal(|ui| {
+        ctx.label_primary(ui, tl!("Prediction"), t);
+        let opts: Vec<(Prediction, &str)> = Prediction::ALL.iter().map(|p| (*p, tl_ctx!("pen prediction", p.label()))).collect();
+        ctx.pill_choice(ui, t, &mut pen.prediction, &opts);
+    });
+    ctx.label_secondary(ui, tl!("Draws a few milliseconds ahead of the pen while it moves, to hide the screen's delay. Never saved."), t);
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ctx.label_primary(ui, tl!("Saved detail"), t);
+        let opts: Vec<(Fidelity, &str)> = Fidelity::ALL.iter().map(|f| (*f, tl_ctx!("saved detail", f.label()))).collect();
+        ctx.pill_choice(ui, t, &mut pen.fidelity, &opts);
+    });
+    ctx.label_secondary(ui, tl!("Exact keeps every point. Fine drops only points no one can see. Compact makes smaller files."), t);
+    ui.add_space(8.0);
+
+    ctx.checkbox(ui, &mut pen.snap_shapes, tl!("Hold the pen still at the end of a stroke to make a shape"), t);
+    ui.add_enabled_ui(pen.snap_shapes, |ui| {
+        ui.horizontal(|ui| {
+            let label = ctx.label_primary(ui, tl!("Hold for"), t);
+            ui.add(egui::Slider::new(&mut pen.snap_hold, SNAP_HOLD_RANGE.0..=SNAP_HOLD_RANGE.1).suffix(" s").step_by(0.1)).labelled_by(label.id);
+        });
+    });
+    ui.add_space(8.0);
+
+    ctx.checkbox(ui, &mut pen.low_latency, tl!("Low-latency pen input"), t);
+    ctx.label_secondary(ui, tl!("Android: every pen sample reaches the app as it happens, not once a frame."), t);
+    let finger = app.touch_is_stylus == Some(false);
+    ctx.checkbox(ui, &mut app.stylus_only, tl!("Stylus only: fingers scroll"), t);
+    ui.add_space(8.0);
+
+    let pen = app.comment_prefs.pen.clone();
+    super::stylus_pad::stylus_pad(ui, t, &pen, finger, 110.0);
+    ui.add_space(6.0);
+    if ui.add_enabled(app.comment_prefs.pen != PenSettings::default(), egui::Button::new(tl!("Restore stylus defaults"))).clicked() {
+        app.comment_prefs.pen = PenSettings::default();
+    }
 }
 
 /// Content for Card 5: Fill & Sign

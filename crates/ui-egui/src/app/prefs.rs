@@ -180,6 +180,7 @@ impl PdfCraftApp {
         // Set outside json! above, which is at serde_json's macro recursion limit.
         v["hide_empty_highlight_hover"] = serde_json::Value::Bool(self.comment_prefs.hide_empty_highlight_hover);
         v["straight_marker"] = serde_json::Value::Bool(self.comment_prefs.straight_marker);
+        v["pen"] = self.comment_prefs.pen.to_json();
         // The Print dialog's own paper sizes (print.page-setup).
         v["print_custom_papers"] = serde_json::json!(self.print_draft.custom_papers);
         v["show_page_edge_shadows"] = self.show_page_edge_shadows.into();
@@ -490,6 +491,9 @@ impl PdfCraftApp {
         }
         if let Some(straight) = v["straight_marker"].as_bool() {
             self.comment_prefs.straight_marker = straight;
+        }
+        if v["pen"].is_object() {
+            self.comment_prefs.pen = crate::comments::PenSettings::from_json(&v["pen"]);
         }
         if let Some(pinned) = v["comment_tool_pinned"].as_bool() {
             self.comment_prefs.pinned = pinned;

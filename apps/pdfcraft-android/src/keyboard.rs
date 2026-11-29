@@ -81,10 +81,12 @@ impl Shell {
     }
 
     /// Asks the activity what the touch that just began is ("0" finger, "1" stylus, "2" stylus
-    /// erasing), and tells the app.
+    /// erasing), and tells the app. It tells the activity the Stylus only and Low-latency pen
+    /// settings ("1" or "0" each), which its palm rejection and pen delivery follow.
     fn touch_kind(&mut self) -> Option<String> {
-        let only = if self.app.stylus_only { "1" } else { "0" };
-        let kind = self.java.as_ref().and_then(|java| java.call(jni_str!("touchTool"), only));
+        let flag = |on: bool| if on { '1' } else { '0' };
+        let settings: String = [flag(self.app.stylus_only), flag(self.app.comment_prefs.pen.low_latency)].iter().collect();
+        let kind = self.java.as_ref().and_then(|java| java.call(jni_str!("touchTool"), &settings));
         let stylus = kind.as_deref().map(|k| k != "0");
         self.app.touch_is_stylus = stylus;
         if stylus == Some(true) {

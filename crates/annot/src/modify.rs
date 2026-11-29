@@ -886,6 +886,21 @@ fn ink_strokes(doc: &Document, d: &Dict) -> Result<Vec<Vec<[f64; 2]>>, AnnotErro
     Ok(strokes)
 }
 
+/// The widths `/PCWidths` gives each of `strokes` (a pressure drawing), as multiples of the
+/// style's width, within the appearance's limits: `None` for a stroke without one per point.
+fn stroke_widths(d: &Dict, strokes: &[Vec<[f64; 2]>]) -> Vec<Option<Vec<f64>>> {
+    let list = d.get(b"PCWidths").and_then(Object::as_array);
+    strokes
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let w: Vec<f64> = list?.get(i)?.as_array()?.iter().map(Object::as_f64).collect::<Option<_>>()?;
+            (w.len() == s.len() && w.iter().all(|x| x.is_finite()))
+                .then(|| w.iter().map(|x| x.clamp(appearance::MIN_INK_WIDTH_FACTOR, appearance::MAX_INK_WIDTH_FACTOR)).collect())
+        })
+        .collect()
+}
+
 fn resize_ink(doc: &mut Document, r: ObjRef, rect: [f64; 4], meta: &Meta) -> Result<(), AnnotError> {
     let d = annot_dict(doc, r);
     let strokes = ink_strokes(doc, &d)?;
@@ -1077,8 +1092,10 @@ fn ink_rect_for_width(d: &Dict, old_w: f64, w: f64) -> Option<[f64; 4]> {
     let Some(old_rect) = four(&vals).map(normalize) else {
         return Some(grow(inner, w / 2.0 + 1.0));
     };
-    let old_half = old_w / 2.0;
-    let new_half = w / 2.0;
+    // A pressure stroke reaches as far as its widest point.
+    let widest = stroke_widths(d, &strokes).into_iter().flatten().flatten().fold(1.0f64, |m, f| m.max(f));
+    let old_half = old_w / 2.0 * widest;
+    let new_half = w / 2.0 * widest;
     let base = [
         (inner[0] - old_rect[0] - old_half).max(1.0),
         (inner[1] - old_rect[1] - old_half).max(1.0),
@@ -1508,21 +1525,27 @@ pub fn erase_ink(doc: &mut Document, page: usize, index: usize, path: &[[f64; 2]
             (p[0] - (a[0] + t * dx)).hypot(p[1] - (a[1] + t * dy)) <= radius
         })
     };
+    // A pressure drawing's widths (`/PCWidths`) are cut with its strokes.
+    let widths = stroke_widths(&d, &strokes);
+    let pressure = widths.iter().any(Option::is_some);
     let mut kept: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut kept_widths: Vec<Vec<f64>> = Vec::new();
     let mut erased = false;
     let mut samples = 0usize;
-    for s in &strokes {
+    for (s, sw) in strokes.iter().zip(&widths) {
+        let width_at = |i: usize| sw.as_ref().and_then(|w| w.get(i)).copied().unwrap_or(1.0);
         // Densify so long segments are cut where the eraser crosses them.
-        let mut pts: Vec<[f64; 2]> = Vec::new();
-        for w in s.windows(2) {
+        let mut pts: Vec<([f64; 2], f64)> = Vec::new();
+        for (i, w) in s.windows(2).enumerate() {
             let n = ((w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) / (radius / 2.0)).ceil().clamp(1.0, 2000.0) as usize;
             samples = samples.saturating_add(n);
             if samples > MAX_ERASE_SAMPLES {
                 return Err(AnnotError::Invalid("the drawing is too large to erase at this eraser size".into()));
             }
+            let (w0, w1) = (width_at(i), width_at(i + 1));
             for k in 0..n {
                 let t = k as f64 / n as f64;
-                pts.push([w[0][0] + (w[1][0] - w[0][0]) * t, w[0][1] + (w[1][1] - w[0][1]) * t]);
+                pts.push(([w[0][0] + (w[1][0] - w[0][0]) * t, w[0][1] + (w[1][1] - w[0][1]) * t], w0 + (w1 - w0) * t));
             }
         }
         if let Some(last) = s.last() {
@@ -1531,22 +1554,26 @@ pub fn erase_ink(doc: &mut Document, page: usize, index: usize, path: &[[f64; 2]
             if samples > MAX_ERASE_SAMPLES {
                 return Err(AnnotError::Invalid("the drawing is too large to erase at this eraser size".into()));
             }
-            pts.push(*last);
+            pts.push((*last, width_at(s.len().saturating_sub(1))));
         }
-        let mut run: Vec<[f64; 2]> = Vec::new();
-        for p in pts {
+        let mut run: Vec<([f64; 2], f64)> = Vec::new();
+        for (p, w) in pts {
             if near(p) {
                 erased = true;
                 if run.len() >= 2 {
-                    kept.push(std::mem::take(&mut run));
+                    let (points, ws) = std::mem::take(&mut run).into_iter().unzip();
+                    kept.push(points);
+                    kept_widths.push(ws);
                 }
                 run.clear();
             } else {
-                run.push(p);
+                run.push((p, w));
             }
         }
         if run.len() >= 2 {
-            kept.push(run);
+            let (points, ws) = run.into_iter().unzip();
+            kept.push(points);
+            kept_widths.push(ws);
         }
     }
     if !erased {
@@ -1563,9 +1590,15 @@ pub fn erase_ink(doc: &mut Document, page: usize, index: usize, path: &[[f64; 2]
         return Err(AnnotError::Invalid(format!("erasing would leave a drawing with more than {MAX_STORED_INK_POINTS} points")));
     }
     let width = d.get(b"BS").and_then(|b| b.as_dict()).and_then(|b| b.get(b"W")).and_then(|w| w.as_f64()).unwrap_or(1.0);
-    let rect = grow(bounds(kept.iter().flatten().copied()).unwrap_or_default(), width / 2.0 + 1.0);
+    let widest = if pressure { kept_widths.iter().flatten().fold(1.0f64, |m, w| m.max(*w)) } else { 1.0 };
+    let rect = grow(bounds(kept.iter().flatten().copied()).unwrap_or_default(), width / 2.0 * widest + 1.0);
     doc.update_dict(r, |d| {
         d.set(b"InkList".to_vec(), Object::Array(kept.iter().map(|s| num_array(&s.concat())).collect()));
+        if pressure {
+            d.set(b"PCWidths".to_vec(), Object::Array(kept_widths.iter().map(|w| num_array(&appearance::stored_widths(w))).collect()));
+        } else {
+            d.remove(b"PCWidths");
+        }
         d.set(b"Rect".to_vec(), num_array(&rect));
         touch(d, meta);
     })?;
